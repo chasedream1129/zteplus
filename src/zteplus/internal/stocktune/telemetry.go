@@ -619,6 +619,124 @@ func (e *Engine) InspectHardwarePerf(ctx context.Context) (HardwarePerfReport, e
 	return rep, nil
 }
 
+// InspectLinuxHardwarePerf collects vendor-agnostic read-only Linux hardware
+// telemetry (Ethernet counters, conntrack, meminfo, NET_RX softirq, top IRQs,
+// RPS masks, thermal_zone sensors, and MTD bad blocks) without sendcmd or ZTE
+// /proc/zte nodes.
+func InspectLinuxHardwarePerf(fs FS, now func() time.Time, ethIfaces, rpsIfaces []string) HardwarePerfReport {
+	if fs == nil {
+		fs = OSFS{}
+	}
+	if now == nil {
+		now = time.Now
+	}
+	rep := HardwarePerfReport{
+		Ethernet:         ethernetLinksFor(fs, ethIfaces),
+		IPv4DefaultRoute: defaultRouteV4(fs),
+		CollectedAt:      now().UTC().Format(time.RFC3339),
+		RPSCPUs:          map[string]string{},
+	}
+	if b, err := fs.ReadFile("/proc/sys/net/netfilter/nf_conntrack_count"); err == nil {
+		rep.ConntrackCount, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if b, err := fs.ReadFile("/proc/sys/net/netfilter/nf_conntrack_max"); err == nil {
+		rep.ConntrackMax, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if rep.ConntrackMax > 0 {
+		rep.ConntrackPct = float64(rep.ConntrackCount) * 100.0 / float64(rep.ConntrackMax)
+	}
+	if b, err := fs.ReadFile("/proc/meminfo"); err == nil {
+		mi := parseMemInfoBytes(b)
+		rep.MemTotalBytes = mi["MemTotal"]
+		rep.MemAvailableBytes = mi["MemAvailable"]
+		rep.SlabBytes = mi["Slab"]
+		rep.CachedBytes = mi["Cached"]
+	}
+	if b, err := fs.ReadFile("/proc/softirqs"); err == nil {
+		if counts := parseSoftirqLine(b, "NET_RX"); len(counts) > 0 {
+			rep.NetRXPerCPU = counts
+			var sum uint64
+			for _, v := range counts {
+				sum += v
+			}
+			if sum > 0 {
+				rep.NetRXCPU0SharePct = float64(counts[0]) * 100.0 / float64(sum)
+			}
+		}
+	}
+	if b, err := fs.ReadFile("/proc/interrupts"); err == nil {
+		rep.TopIRQs = parseTopNetIRQs(b, 8)
+	}
+	if len(rpsIfaces) == 0 {
+		rpsIfaces = []string{"br-lan", "eth0", "eth1", "wl0", "wl1"}
+	}
+	for _, iface := range rpsIfaces {
+		iface = strings.TrimSpace(iface)
+		if iface == "" {
+			continue
+		}
+		p := filepath.Join("/sys/class/net", iface, "queues/rx-0/rps_cpus")
+		if b, err := fs.ReadFile(p); err == nil {
+			rep.RPSCPUs[iface] = strings.TrimSpace(string(b))
+		}
+	}
+	if entries, err := fs.ReadDir("/sys/class/thermal"); err == nil {
+		for _, ent := range entries {
+			if !strings.HasPrefix(ent.Name(), "thermal_zone") {
+				continue
+			}
+			if b, err := fs.ReadFile(filepath.Join("/sys/class/thermal", ent.Name(), "temp")); err == nil {
+				if milli, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && milli > 0 {
+					sensor := ent.Name()
+					if tb, err := fs.ReadFile(filepath.Join("/sys/class/thermal", ent.Name(), "type")); err == nil {
+						if typ := strings.TrimSpace(string(tb)); typ != "" {
+							sensor = typ
+						}
+					}
+					rep.Thermals = append(rep.Thermals, ThermalReading{
+						Sensor: sensor,
+						TempC:  float64(milli) / 1000.0,
+					})
+				}
+			}
+		}
+	}
+	if entries, err := fs.ReadDir("/sys/class/mtd"); err == nil {
+		var childBad, childCount, wholeBad int
+		for _, ent := range entries {
+			name := ent.Name()
+			if !strings.HasPrefix(name, "mtd") || strings.HasSuffix(name, "ro") {
+				continue
+			}
+			if _, err := strconv.Atoi(name[3:]); err != nil {
+				continue
+			}
+			rep.MTDCount++
+			label := ""
+			if nb, err := fs.ReadFile(filepath.Join("/sys/class/mtd", name, "name")); err == nil {
+				label = strings.ToLower(strings.TrimSpace(string(nb)))
+			}
+			isWhole := label == "whole flash" || label == "full flash" || label == "all" || label == "spi-nand" || label == "spinand" || strings.HasPrefix(label, "spi")
+			if b, err := fs.ReadFile(filepath.Join("/sys/class/mtd", name, "bad_blocks")); err == nil {
+				if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n >= 0 {
+					if isWhole {
+						wholeBad += n
+					} else {
+						childBad += n
+						childCount++
+					}
+				}
+			}
+		}
+		if childCount > 0 {
+			rep.MTDBadBlocks = childBad
+		} else {
+			rep.MTDBadBlocks = wholeBad
+		}
+	}
+	return rep
+}
+
 // ---- Parsers ----
 
 func inferWLANADBand(fields map[string]string) string {

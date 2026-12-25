@@ -6,6 +6,7 @@ package hwprofile
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -141,24 +142,33 @@ type USBInfo struct {
 
 // Profile is the probed hardware & capability snapshot for the running router.
 type Profile struct {
-	BoardType     string         `json:"board_type,omitempty"`
-	CPUName       string         `json:"cpu_name,omitempty"`
-	CPUCores      int            `json:"cpu_cores"`
-	RAMMB         int            `json:"ram_mb"`
-	MemTotalBytes uint64         `json:"mem_total_bytes,omitempty"`
-	FlashMB       int            `json:"flash_mb,omitempty"`
-	Tier          Tier           `json:"tier"`
-	ConntrackMax  int            `json:"conntrack_max"`
-	FFEMaxFlows   int            `json:"ffe_max_flows"`
-	WiFiVendor    string         `json:"wifi_vendor"` // "qualcomm" | "mediatek" | "generic"
-	HasMLO        bool           `json:"has_mlo"`
-	HasAESCE      bool           `json:"has_aes_ce,omitempty"`
-	Ports         []EthPort      `json:"ports,omitempty"`
-	Radios        []RadioSummary `json:"radios,omitempty"`
-	USB           USBInfo        `json:"usb"`
-	Capabilities  []string       `json:"capabilities"`
-	Limits        TierLimits     `json:"limits"`
+	Vendor          string         `json:"vendor,omitempty"` // "zte" | "xiaomi" | ""
+	BoardType       string         `json:"board_type,omitempty"`
+	FirmwareVersion string         `json:"firmware_version,omitempty"`
+	CPUName         string         `json:"cpu_name,omitempty"`
+	CPUCores        int            `json:"cpu_cores"`
+	RAMMB           int            `json:"ram_mb"`
+	MemTotalBytes   uint64         `json:"mem_total_bytes,omitempty"`
+	FlashMB         int            `json:"flash_mb,omitempty"`
+	Tier            Tier           `json:"tier"`
+	ConntrackMax    int            `json:"conntrack_max"`
+	FFEMaxFlows     int            `json:"ffe_max_flows"`
+	OffloadEngine   string         `json:"offload_engine,omitempty"` // e.g. "mtk_hnat" | "mtk_hnat_wed"
+	OffloadActive   *bool          `json:"offload_active,omitempty"`
+	OffloadFlows    int            `json:"offload_flows,omitempty"`
+	WiFiVendor      string         `json:"wifi_vendor"` // "qualcomm" | "mediatek" | "generic"
+	HasMLO          bool           `json:"has_mlo"`
+	HasAESCE        bool           `json:"has_aes_ce,omitempty"`
+	MemoryCgroup    *bool          `json:"memory_cgroup,omitempty"`
+	Ports           []EthPort      `json:"ports,omitempty"`
+	Radios          []RadioSummary `json:"radios,omitempty"`
+	USB             USBInfo        `json:"usb"`
+	Capabilities    []string       `json:"capabilities"`
+	Limits          TierLimits     `json:"limits"`
 }
+
+// IsMiWiFi reports whether the profiled host runs stock Xiaomi MiWiFi firmware.
+func (p Profile) IsMiWiFi() bool { return p.Vendor == "xiaomi" }
 
 // EffectiveCoreMemoryMB resolves the effective service cgroup memory cap.
 // A configured value of 0 means automatic; the shipped BE5100 default (128)
@@ -330,6 +340,7 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 	boardRAMMB := 0
 	if b, err := fs.ReadFile("/proc/capability/boardtype"); err == nil {
 		bt := parseKVColon(b)
+		p.Vendor = "zte"
 		p.BoardType = bt["type"]
 		p.CPUName = bt["cpuname"]
 		if n, err := strconv.Atoi(bt["cpuprocess"]); err == nil && n > 0 && n <= 1024 {
@@ -388,6 +399,10 @@ func Probe(ctx context.Context, fs FSReader, cmd CmdRunner) Profile {
 		if n := parseFFEMaxFlows(b); n > 0 {
 			p.FFEMaxFlows = n
 		}
+	}
+	if b, err := fs.ReadFile("/proc/cgroups"); err == nil {
+		hasMem := hasEnabledCgroupSubsys(b, "memory")
+		p.MemoryCgroup = &hasMem
 	}
 
 	// 5. Ethernet ports (/proc/capability/ethernetmac, falling back to /sys/class/net/eth*
@@ -457,6 +472,47 @@ func RefreshDynamic(ctx context.Context, p *Profile, fs FSReader, cmd CmdRunner)
 			}
 		}
 	}
+	if p.IsMiWiFi() {
+		refreshMiWiFiOffload(p, fs)
+	}
+}
+
+func refreshMiWiFiOffload(p *Profile, fs FSReader) {
+	b, err := fs.ReadFile("/sys/kernel/debug/hnat/hook_toggle")
+	if err != nil {
+		return
+	}
+	active := strings.TrimSpace(string(b)) == "1"
+	engine := "mtk_hnat"
+	if w, err := fs.ReadFile("/sys/kernel/debug/hnat/whnat_interface"); err == nil && strings.TrimSpace(string(w)) != "" {
+		engine = "mtk_hnat_wed"
+	}
+	p.OffloadEngine = engine
+	p.OffloadActive = &active
+	if active {
+		if entries, err := fs.ReadFile("/sys/kernel/debug/hnat/all_entry"); err == nil {
+			p.OffloadFlows = bytes.Count(entries, []byte("state=BIND"))
+		} else {
+			p.OffloadFlows = 0
+		}
+	} else {
+		p.OffloadFlows = 0
+	}
+}
+
+func hasEnabledCgroupSubsys(raw []byte, name string) bool {
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) >= 4 && f[0] == name {
+			return f[3] == "1"
+		}
+	}
+	return false
 }
 
 // ResolveIW prefers stock locations and verifies the PATH fallback against
@@ -501,6 +557,11 @@ func detectWiFiVendor(fs FSReader) string {
 		}
 	}
 	return "generic"
+}
+
+// BuildCapabilities derives the sorted capability token list for a Profile.
+func BuildCapabilities(p Profile) []string {
+	return buildCapabilities(p)
 }
 
 func buildCapabilities(p Profile) []string {

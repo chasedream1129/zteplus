@@ -92,11 +92,13 @@ func run() error {
 	}
 
 	if *check {
+		plat := platform.Resolve(context.Background(), nil)
+		options := config.FileOptions{DataDir: *dataDir, ExplicitPlatform: plat.Name() == "miwifi"}
 		path := *cfgPath
 		if path == "" {
 			path = config.ConfigPathForDataDir(*dataDir)
 		}
-		cfg, err := config.ValidateFile(path)
+		cfg, err := options.ValidateFile(path)
 		if err != nil {
 			return err
 		}

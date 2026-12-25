@@ -114,7 +114,7 @@ func (s stubAdapter) ProbeHardware(ctx context.Context, r hwprofile.FSReader, cm
 func TestBuiltinAdaptersAndOrder(t *testing.T) {
 	saveRegistry(t)
 	names := RegisteredNames()
-	want := []string{"zte", "generic"}
+	want := []string{"zte", "miwifi", "generic"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("RegisteredNames() = %v, want %v", names, want)
 	}
@@ -216,7 +216,7 @@ func TestExternalAdapterRegistrationOverridesPriority(t *testing.T) {
 	Register(500, nil)
 	Register(500, func() Adapter { return nil })
 	Register(500, func() Adapter { return stubAdapter{name: "  "} })
-	if got := RegisteredNames(); !slices.Equal(got, []string{"zte", "generic"}) {
+	if got := RegisteredNames(); !slices.Equal(got, []string{"zte", "miwifi", "generic"}) {
 		t.Fatalf("invalid registrations mutated registry: %v", got)
 	}
 

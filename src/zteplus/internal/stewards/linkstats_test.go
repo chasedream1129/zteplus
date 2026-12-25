@@ -135,3 +135,52 @@ func TestApstatsFallbackAndMultiLANPorts(t *testing.T) {
 		t.Fatalf("DeviceRegistry.SetTraffic dropped wifi telemetry: %+v", got)
 	}
 }
+
+func TestMiWiFiLinkMeterEnrichesWirelessAndWiredDevices(t *testing.T) {
+	const (
+		macWiFi  = "02:00:00:00:20:01"
+		macWired = "02:00:00:00:20:02"
+	)
+	cmd := fakeLinkCmd{out: map[string]string{
+		"iwinfo wl0 assoclist": "ifname: wl0\nstacount: 1\n" +
+			"CLIENT_MAC|PHY|SECU|RSSI|NOISE|SNR|RX_RATE|RX_UC(pkt)|RX_UC(kbyte)|RX_MC(pkt)|RX_MC(kbyte)|TX_RATE|TX_UC(pkt)|TX_UC(kbyte)|TX_MC(pkt)|TX_MC(kbyte)|IDLE(ms)|MBAND|CONN_T(s)|MAXRATE\n" +
+			macWiFi + " ax WPA2PSK -36 -95 59 6.0 0 0 0 0 2401.0 0 0 0 0 0 0 100 2401\n",
+		"iwinfo wl1 assoclist": "No station connected\n",
+		"ubus call trafficd hw": `{
+  "02:00:00:00:20:01": {"hw": "02:00:00:00:20:01", "ifname": "wl0", "assoc": 1, "ip_list": [{"rx_bytes": 500000, "tx_bytes": 100000, "rx_rate": 10000, "tx_rate": 2500}]},
+  "02:00:00:00:20:02": {"hw": "02:00:00:00:20:02", "ifname": "", "assoc": 1, "ip_list": [{"rx_bytes": 900000, "tx_bytes": 300000, "rx_rate": 50000, "tx_rate": 4000}]}
+}`,
+	}}
+
+	devs := []model.Device{
+		{MAC: macWiFi, Online: true, Interface: "br-lan"},
+		{MAC: macWired, Online: true, Interface: "br-lan"},
+	}
+	var m LinkMeter
+	m.SetWiFiVendor("miwifi")
+	m.Sample(devs, cmd)
+
+	if devs[0].Interface != "wl0" || devs[0].RateSource != "wifi" || devs[0].RxBps != 80000 || devs[0].TxBps != 20000 || devs[0].Signal != -36 || devs[0].LinkMbps != 2401.0 || devs[0].WiFiMode != "Wi-Fi 6" {
+		t.Fatalf("MiWiFi wireless enrichment mismatch: %+v", devs[0])
+	}
+	if devs[1].Interface != "br-lan" || devs[1].RateSource != "port" || devs[1].RxBps != 400000 || devs[1].TxBps != 32000 || devs[1].Signal != 0 {
+		t.Fatalf("MiWiFi wired enrichment mismatch: %+v", devs[1])
+	}
+
+	// Verify DeviceRegistry.SetTraffic persists updated wl0 interface from br-lan.
+	arpPath := t.TempDir() + "/arp"
+	if err := os.WriteFile(arpPath, []byte("IP address HW type Flags HW address Mask Device\n"+
+		"192.0.2.11 0x1 0x2 "+macWiFi+" * br-lan\n"+
+		"192.0.2.12 0x1 0x2 "+macWired+" * br-lan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewDeviceRegistry(arpPath, "", nil, time.Now)
+	reg.SetLANBridge("br-lan")
+	reg.SetLANCIDR("192.0.2.0/24")
+	reg.Refresh()
+	reg.SetTraffic(devs)
+	got := reg.List()
+	if len(got) != 2 || got[0].Interface != "wl0" || got[0].WiFiMode != "Wi-Fi 6" || got[1].Interface != "br-lan" || got[1].RateSource != "port" {
+		t.Fatalf("DeviceRegistry.SetTraffic MiWiFi mismatch: %+v", got)
+	}
+}

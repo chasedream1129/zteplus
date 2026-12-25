@@ -357,9 +357,14 @@ func (a *App) diagnosticDocument(ctx context.Context, includeDoctor bool) map[st
 		clockCopy.Error = scrubText(clockCopy.Error)
 	}
 	hw := a.Hardware()
-	curFW := ""
-	if a.stock != nil {
-		curFW = a.stock.Attestation().CurrentFirmware
+	curFW, baseline := "", ""
+	if hw.IsMiWiFi() {
+		curFW = hw.FirmwareVersion
+	} else {
+		if a.stock != nil {
+			curFW = a.stock.Attestation().CurrentFirmware
+		}
+		baseline = model.FirmwareBaselineFor(hw.BoardType, st.Model, curFW)
 	}
 	doc := map[string]any{
 		"meta": map[string]any{
@@ -369,7 +374,7 @@ func (a *App) diagnosticDocument(ctx context.Context, includeDoctor bool) map[st
 			"model":             a.displayModelName(cfg),
 			"kernel":            kernelVersion(),
 			"firmware":          curFW,
-			"firmware_baseline": model.FirmwareBaselineFor(hw.BoardType, st.Model, curFW),
+			"firmware_baseline": baseline,
 			"uptime_seconds":    int64(now.Sub(a.started).Seconds()),
 			"generated_at":      now.UTC().Format(time.RFC3339),
 		},

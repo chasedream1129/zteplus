@@ -4063,7 +4063,7 @@ func (a *App) SetUpdateStopHook(stop func()) {
 // CheckUpgradeServices checks only local prerequisites. Internet availability
 // and third-party plugin health must not determine host rollback.
 func (a *App) CheckUpgradeServices(ctx context.Context) error {
-	cfg, err := config.ValidateFile(a.store.Path())
+	cfg, err := a.store.ValidateFile()
 	if err != nil {
 		return errors.New("主程序配置无法验证")
 	}

@@ -2076,6 +2076,24 @@ func (s *Server) registerResources(srv *mcp.Server) {
 		Description: "Built-in architecture overview, multi-model ZTE router hardware constraints, packet/DNS pipeline, troubleshooting workflow, and safe-tuning guidelines.",
 		MimeType:    "text/markdown",
 		Handler: func(ctx context.Context) (string, error) {
+			if hw := s.be.Hardware(); hw.IsMiWiFi() {
+				deviceLabel := s.be.Status().Model
+				if deviceLabel == "" {
+					deviceLabel = hw.BoardType
+				} else if hw.BoardType != "" && !strings.Contains(deviceLabel, hw.BoardType) {
+					deviceLabel = fmt.Sprintf("%s (%s)", deviceLabel, hw.BoardType)
+				}
+				header := fmt.Sprintf(`> **Active Platform Notice (Xiaomi MiWiFi Control-Plane Mode)**
+> - **Device**: %s · ROM %s · Tier: %s
+> - **Storage & Bridge**: Persistent data lives under a non-/Plugin data_dir (e.g. /data/zteplus); LAN bridge is br-lan (net_capture maps "br0"/"lan" aliases automatically).
+> - **Hardware Offload**: MTK HWNAT/WED (NOT ZTE FFE); firewall uses OpenWrt fw3 + legacy iptables/ip6tables 1.6.x with head-placed ZTEPLUS_* guards.
+> - **Tool Scope**: Level-1 read-only diagnostics (stock_wifi_status, stock_hardware_perf, net_capture, router_*) are available; ZTE-only stock_csp_inspect and Level-3 stock_tuning writes are intentionally disabled.
+
+`,
+					deviceLabel, hw.FirmwareVersion, hw.Tier,
+				)
+				return header + aiBuiltinGuide, nil
+			}
 			return aiBuiltinGuide, nil
 		},
 	})

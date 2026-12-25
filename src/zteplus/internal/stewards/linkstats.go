@@ -14,10 +14,14 @@ import (
 
 type station struct {
 	netCounters
-	rxOK, txOK bool
-	signal     int
-	link       float64
-	mode       string
+	iface        string
+	rxOK, txOK   bool
+	directRateOK bool
+	clientRxBps  int64
+	clientTxBps  int64
+	signal       int
+	link         float64
+	mode         string
 }
 
 func stations(raw []byte) map[string]*station {
@@ -32,12 +36,16 @@ func fromWiFiStations(in map[string]*wifi.Station) map[string]*station {
 	out := make(map[string]*station, len(in))
 	for mac, ws := range in {
 		out[mac] = &station{
-			netCounters: netCounters{Rx: ws.RxBytes, Tx: ws.TxBytes},
-			rxOK:        ws.RxOK,
-			txOK:        ws.TxOK,
-			signal:      ws.SignalDBm,
-			link:        ws.LinkMbps,
-			mode:        ws.Mode,
+			netCounters:  netCounters{Rx: ws.RxBytes, Tx: ws.TxBytes},
+			iface:        ws.Iface,
+			rxOK:         ws.RxOK,
+			txOK:         ws.TxOK,
+			directRateOK: ws.DirectRateOK,
+			clientRxBps:  ws.ClientRxBps,
+			clientTxBps:  ws.ClientTxBps,
+			signal:       ws.SignalDBm,
+			link:         ws.LinkMbps,
+			mode:         ws.Mode,
 		}
 	}
 	return out
@@ -64,25 +72,27 @@ type LinkMeter struct {
 	wifiVendor string
 }
 
-// SetWiFiVendor pins the Wi-Fi driver ("qualcomm" or "mediatek"); empty uses auto-fallback.
+// SetWiFiVendor pins the Wi-Fi driver ("qualcomm", "mediatek", or "miwifi");
+// empty uses auto-fallback.
 func (m *LinkMeter) SetWiFiVendor(vendor string) {
 	m.wifiVendor = vendor
 }
 
 func (m *LinkMeter) Sample(devices []model.Device, cmd CommandRunner) {
+	miWiFi := strings.EqualFold(strings.TrimSpace(m.wifiVendor), "miwifi")
 	ports := map[string]int{}
 	targetMACs := map[string][]string{}
 	for _, d := range devices {
 		if d.Online && !d.Internal {
 			ports[d.Interface]++
-			if wifi.IsWiFiIface(d.Interface) {
+			if wifi.IsWiFiIface(d.Interface) || (miWiFi && wifi.IsMiWiFiIface(d.Interface)) {
 				targetMACs[d.Interface] = append(targetMACs[d.Interface], d.MAC)
 			}
 		}
 	}
 	var ifaces []string
 	for name := range ports {
-		if wifi.IsWiFiIface(name) {
+		if wifi.IsWiFiIface(name) || (miWiFi && wifi.IsMiWiFiIface(name)) {
 			ifaces = append(ifaces, name)
 		}
 	}
@@ -100,6 +110,27 @@ func (m *LinkMeter) Sample(devices []model.Device, cmd CommandRunner) {
 }
 
 func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiStats map[string]map[string]*station, nets map[string]netCounters, now time.Time) {
+	miWiFi := strings.EqualFold(strings.TrimSpace(m.wifiVendor), "miwifi")
+	var byMAC map[string]*station
+	if miWiFi {
+		byMAC = map[string]*station{}
+		ifaces := make([]string, 0, len(wifiStats))
+		for iface := range wifiStats {
+			ifaces = append(ifaces, iface)
+		}
+		sort.Strings(ifaces)
+		for _, iface := range ifaces {
+			for mac, st := range wifiStats[iface] {
+				if st == nil {
+					continue
+				}
+				// Prefer associated wireless radio entries over wired "" bucket.
+				if prev := byMAC[mac]; prev == nil || (prev.iface == "" && st.iface != "") {
+					byMAC[mac] = st
+				}
+			}
+		}
+	}
 	next := map[string]linkReading{}
 	for i := range devices {
 		d := &devices[i]
@@ -110,8 +141,28 @@ func (m *LinkMeter) update(devices []model.Device, ports map[string]int, wifiSta
 		}
 		var nc netCounters
 		source := "wifi"
-		if st := wifiStats[d.Interface][d.MAC]; st != nil {
-			d.Signal, d.LinkMbps, d.WiFiMode = st.signal, st.link, st.mode
+		st := wifiStats[d.Interface][d.MAC]
+		if st == nil && byMAC != nil {
+			st = byMAC[d.MAC]
+		}
+		if st != nil {
+			if miWiFi && st.iface == "" {
+				source = "port"
+			} else {
+				if miWiFi && st.iface != "" {
+					d.Interface = st.iface
+				}
+				d.Signal, d.LinkMbps, d.WiFiMode = st.signal, st.link, st.mode
+			}
+			if st.directRateOK {
+				d.RxBps = st.clientRxBps
+				d.TxBps = st.clientTxBps
+				d.RateSource = source
+				if st.rxOK && st.txOK {
+					next[d.MAC] = linkReading{st.netCounters, d.Interface, now}
+				}
+				continue
+			}
 			if !st.rxOK || !st.txOK {
 				continue
 			}

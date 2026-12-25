@@ -996,3 +996,64 @@ func TestMonitorWANDetectionFallbacksAndPromotion(t *testing.T) {
 		t.Fatalf("expected ppp0 rates rx=8000 tx=4000, got rx=%d tx=%d", s5.RxBps, s5.TxBps)
 	}
 }
+
+func TestMonitorWANCountersOverrideUnderHWNAT(t *testing.T) {
+	now := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
+	proc := &fakeProc{files: map[string]string{
+		"/proc/net/route": "Iface Destination Gateway Flags\npppoe-wan 00000000 0100000A 0003\n",
+		"/proc/net/dev": "Inter-| Receive | Transmit\n" +
+			" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n" +
+			"pppoe-wan: 100 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n" +
+			"br-lan: 500 5 0 0 0 0 0 0 250 2 0 0 0 0 0 0\n",
+	}}
+	rd, ok := ParseTrafficdWAN([]byte(`{"rx_bytes":1000000,"tx_bytes":200000,"rx_rate":50000,"tx_rate":10000}`))
+	if !ok || rd.RxBytes != 1000000 || rd.TxBytes != 200000 || !rd.HasRate || rd.RxBps != 400000 || rd.TxBps != 80000 {
+		t.Fatalf("ParseTrafficdWAN mismatch: %+v ok=%v", rd, ok)
+	}
+	if _, bad := ParseTrafficdWAN([]byte(`{}`)); bad {
+		t.Fatal("empty JSON should fail ParseTrafficdWAN")
+	}
+
+	cur := rd
+	m := NewMonitor(proc, "", func() time.Time { return now }, nil)
+	m.SetLANBridge("br-lan")
+	m.SetWANCounters(func() (WANCounterReading, bool) { return cur, true })
+
+	s1 := m.Tick()
+	if m.WAN().Iface != "pppoe-wan" || s1.RxTotal != 1000000 || s1.RxBps != 400000 || s1.TxBps != 80000 {
+		t.Fatalf("first HWNAT tick mismatch: wan=%+v sample=%+v", m.WAN(), s1)
+	}
+	now = now.Add(2 * time.Second)
+	s2 := m.Tick()
+	if s2.RxBps != 400000 || s2.TxBps != 80000 || m.WAN().DailyRxBytes != 0 {
+		t.Fatalf("intermediate smooth tick mismatch: wan=%+v sample=%+v", m.WAN(), s2)
+	}
+	now = now.Add(3 * time.Second)
+	cur = WANCounterReading{RxBytes: 1250000, TxBytes: 250000, RxBps: 400000, TxBps: 80000, HasRate: true}
+	s3 := m.Tick()
+	if s3.RxTotal != 1250000 || m.WAN().DailyRxBytes != 250000 || m.WAN().DailyTxBytes != 50000 {
+		t.Fatalf("flush tick daily accumulation mismatch: wan=%+v sample=%+v", m.WAN(), s3)
+	}
+}
+
+func TestMiWiFiOtapredSilentUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	otaPath := filepath.Join(dir, "otapred")
+	if err := os.WriteFile(otaPath, []byte("config ota 'settings'\n\toption enabled '1'\n\toption auto '1'\n\toption plugin '0'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sg := NewSecGuard(nil, nil, "192.0.2.0/24", time.Now)
+	sg.SetMiWiFiOTAPath(otaPath)
+	st := sg.Check(context.Background())
+	if !st.SilentUpgrade.Known || st.SilentUpgrade.Source != "miwifi_otapred" || st.SilentUpgrade.AutoUpgrade != 1 || st.SilentUpgrade.ScheduledUpgrade != 0 || st.SilentUpgrade.AllLocked {
+		t.Fatalf("unlocked otapred mismatch: %+v", st.SilentUpgrade)
+	}
+
+	if err := os.WriteFile(otaPath, []byte("config ota 'settings'\n\toption enabled '1'\n\toption auto '0'\n\toption plugin '0'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stLocked := sg.Check(context.Background())
+	if !stLocked.SilentUpgrade.Known || !stLocked.SilentUpgrade.AllLocked || stLocked.SilentUpgrade.AutoUpgrade != 0 || stLocked.SilentUpgrade.ScheduledUpgrade != 0 {
+		t.Fatalf("locked otapred mismatch: %+v", stLocked.SilentUpgrade)
+	}
+}

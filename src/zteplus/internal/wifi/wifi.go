@@ -20,15 +20,18 @@ type CommandRunner interface {
 
 // Station holds normalized per-client Wi-Fi telemetry across radio vendors.
 type Station struct {
-	MAC       string
-	Iface     string
-	RxBytes   uint64
-	TxBytes   uint64
-	RxOK      bool
-	TxOK      bool
-	SignalDBm int
-	LinkMbps  float64
-	Mode      string // human-readable standard/width, e.g. "Wi-Fi 7 · 160MHz"
+	MAC          string
+	Iface        string
+	RxBytes      uint64
+	TxBytes      uint64
+	RxOK         bool
+	TxOK         bool
+	DirectRateOK bool
+	ClientRxBps  int64
+	ClientTxBps  int64
+	SignalDBm    int
+	LinkMbps     float64
+	Mode         string // human-readable standard/width, e.g. "Wi-Fi 7 · 160MHz"
 }
 
 // Driver abstracts vendor-specific Wi-Fi radio and station telemetry.
@@ -52,9 +55,24 @@ func NewDriverWithIW(vendor string, cmd CommandRunner, iwPath string) Driver {
 		return &qualcommDriver{base}
 	case "mediatek":
 		return &mediatekDriver{base}
+	case "miwifi":
+		return newMiWiFiDriver(cmd)
 	default:
 		return &autoDriver{base}
 	}
+}
+
+// IsMiWiFiIface reports whether name is a Xiaomi MiWiFi AP interface (wl0, wl1, ...).
+func IsMiWiFiIface(name string) bool {
+	if !strings.HasPrefix(name, "wl") || len(name) <= 2 {
+		return false
+	}
+	for _, r := range name[2:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // IsWiFiIface reports whether name is a ZTE wlan AP interface (wlan0..wlan15).

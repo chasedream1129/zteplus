@@ -1,7 +1,9 @@
 package stewards
 
 import (
+	"bufio"
 	"context"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ type CommandRunner interface {
 // writes CloudServer/TimeUpgrade/Upgrade.
 type SilentUpgrade struct {
 	Known            bool   `json:"known"`
+	Source           string `json:"source,omitempty"` // "" (ZTE sendcmd) | "miwifi_otapred"
 	AutoUpgrade      int    `json:"auto_upgrade"`
 	ScheduledUpgrade int    `json:"scheduled_upgrade"`
 	TimerSwitch      int    `json:"timer_switch"`
@@ -48,12 +51,13 @@ type GuardPlane interface {
 
 // SecGuard owns ZTEPLUS_SEC_GUARD plus the read-only firmware switch view.
 type SecGuard struct {
-	mu     sync.Mutex
-	dp     GuardPlane
-	runner CommandRunner
-	lan    string
-	now    func() time.Time
-	last   SecurityStatus
+	mu            sync.Mutex
+	dp            GuardPlane
+	runner        CommandRunner
+	miWiFiOTAPath string
+	lan           string
+	now           func() time.Time
+	last          SecurityStatus
 }
 
 // NewSecGuard creates the steward.  A nil plane reports the guard as absent
@@ -63,6 +67,14 @@ func NewSecGuard(dp GuardPlane, runner CommandRunner, lanCIDR string, now func()
 		now = time.Now
 	}
 	return &SecGuard{dp: dp, runner: runner, lan: lanCIDR, now: now}
+}
+
+// SetMiWiFiOTAPath enables read-only MiWiFi /etc/config/otapred inspection in
+// place of ZTE sendcmd probes.
+func (s *SecGuard) SetMiWiFiOTAPath(path string) {
+	s.mu.Lock()
+	s.miWiFiOTAPath = strings.TrimSpace(path)
+	s.mu.Unlock()
 }
 
 // Check refreshes SEC_GUARD presence and reads the four switch values.  It
@@ -109,6 +121,16 @@ func (s *SecGuard) Last() SecurityStatus {
 const sendcmdBin = "sendcmd"
 
 func (s *SecGuard) readSwitches(ctx context.Context) SilentUpgrade {
+	s.mu.Lock()
+	otaPath := s.miWiFiOTAPath
+	s.mu.Unlock()
+	if otaPath != "" {
+		raw, err := os.ReadFile(otaPath)
+		if err != nil {
+			return SilentUpgrade{Source: "miwifi_otapred", ReadOnly: true, Error: err.Error()}
+		}
+		return ParseMiWiFiOtapred(raw)
+	}
 	out := SilentUpgrade{ReadOnly: true}
 	if s.runner == nil {
 		out.Error = "sendcmd runner unavailable"
@@ -153,6 +175,55 @@ func (s *SecGuard) readSwitches(ctx context.Context) SilentUpgrade {
 	out.AutoUpgrade, out.ScheduledUpgrade, out.TimerSwitch, out.UpgradeUserCfgEn = a, b, c, d
 	out.RandomUpgrade = randomUpgrade
 	out.AllLocked = a == 0 && b == 0 && c == 0 && d == 0 && (randomUpgrade == nil || *randomUpgrade == 0)
+	return out
+}
+
+// ParseMiWiFiOtapred parses read-only MiWiFi /etc/config/otapred UCI settings.
+// Per stock /usr/sbin/otapredownload, `auto` defaults to 0 (ROM auto-upgrade)
+// and `plugin` defaults to 1 (system plugin auto-upgrade).
+func ParseMiWiFiOtapred(raw []byte) SilentUpgrade {
+	out := SilentUpgrade{Source: "miwifi_otapred", ReadOnly: true}
+	inSettings := false
+	foundSettings := false
+	autoVal, hasAuto := 0, false
+	pluginVal, hasPlugin := 1, false
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if f[0] == "config" {
+			inSettings = len(f) >= 3 && f[1] == "ota" && strings.Trim(f[2], `'"`) == "settings"
+			if inSettings {
+				foundSettings = true
+			}
+			continue
+		}
+		if !inSettings || f[0] != "option" || len(f) < 3 {
+			continue
+		}
+		key := strings.Trim(f[1], `'"`)
+		valStr := strings.Trim(f[2], `'"`)
+		switch key {
+		case "auto":
+			if n, err := strconv.Atoi(valStr); err == nil {
+				autoVal, hasAuto = n, true
+			}
+		case "plugin":
+			if n, err := strconv.Atoi(valStr); err == nil {
+				pluginVal, hasPlugin = n, true
+			}
+		}
+	}
+	if !foundSettings && !hasAuto && !hasPlugin {
+		out.Error = "otapred settings missing"
+		return out
+	}
+	out.Known = true
+	out.AutoUpgrade = autoVal
+	out.ScheduledUpgrade = pluginVal
+	out.AllLocked = autoVal == 0 && pluginVal == 0
 	return out
 }
 

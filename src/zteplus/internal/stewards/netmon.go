@@ -3,6 +3,7 @@ package stewards
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -46,6 +47,17 @@ func DefaultPCDNConfig() PCDNConfig {
 
 type netCounters struct{ Rx, Tx uint64 }
 
+// WANCounterReading supplies hardware-offload-aware WAN byte counters and
+// optional windowed rates (e.g. MiWiFi `ubus call trafficd wan`, which accounts
+// for MTK HWNAT/PPE bypassed flows missing from /proc/net/dev).
+type WANCounterReading struct {
+	RxBytes uint64
+	TxBytes uint64
+	RxBps   int64
+	TxBps   int64
+	HasRate bool
+}
+
 type cpuTimes struct{ total, idle uint64 }
 
 // Monitor maintains the 24 h 1-minute history plus 120 live 2 s samples.
@@ -54,6 +66,8 @@ type Monitor struct {
 	r           ProcReader
 	pinnedIface string
 	wanIface    string
+	lanBridge   string
+	wanCounters func() (WANCounterReading, bool)
 	now         func() time.Time
 	alert       func(model.Event)
 
@@ -106,6 +120,47 @@ func NewMonitor(r ProcReader, wanIface string, now func() time.Time, alert func(
 	}
 }
 
+// SetLANBridge configures the LAN bridge name (e.g. "br-lan" on OpenWrt) so
+// WAN auto-detection excludes it from default-route candidates and falls back
+// to it cleanly when WAN is offline.
+func (m *Monitor) SetLANBridge(iface string) {
+	m.mu.Lock()
+	m.lanBridge = strings.TrimSpace(iface)
+	m.mu.Unlock()
+}
+
+// SetWANCounters installs an optional offload-aware WAN counter provider.
+// It is invoked outside the monitor mutex on each tick and falls back to
+// /proc/net/dev whenever it returns ok=false or WAN is on LAN bridge fallback.
+func (m *Monitor) SetWANCounters(fn func() (WANCounterReading, bool)) {
+	m.mu.Lock()
+	m.wanCounters = fn
+	m.mu.Unlock()
+}
+
+// ParseTrafficdWAN parses MiWiFi `ubus call trafficd wan` JSON output.
+func ParseTrafficdWAN(raw []byte) (WANCounterReading, bool) {
+	var doc struct {
+		RxBytes *uint64 `json:"rx_bytes"`
+		TxBytes *uint64 `json:"tx_bytes"`
+		RxRate  *uint64 `json:"rx_rate"`
+		TxRate  *uint64 `json:"tx_rate"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.RxBytes == nil || doc.TxBytes == nil {
+		return WANCounterReading{}, false
+	}
+	out := WANCounterReading{
+		RxBytes: *doc.RxBytes,
+		TxBytes: *doc.TxBytes,
+	}
+	if doc.RxRate != nil && doc.TxRate != nil {
+		out.RxBps = int64(*doc.RxRate * 8)
+		out.TxBps = int64(*doc.TxRate * 8)
+		out.HasRate = true
+	}
+	return out, true
+}
+
 // SetPCDN updates the anomaly policy.
 func (m *Monitor) SetPCDN(c PCDNConfig) {
 	m.mu.Lock()
@@ -116,6 +171,16 @@ func (m *Monitor) SetPCDN(c PCDNConfig) {
 
 // Tick reads all counters and appends one live sample.
 func (m *Monitor) Tick() model.TrafficSample {
+	m.mu.Lock()
+	wanProvider := m.wanCounters
+	m.mu.Unlock()
+
+	var wanOverride WANCounterReading
+	var hasWANOverride bool
+	if wanProvider != nil {
+		wanOverride, hasWANOverride = wanProvider()
+	}
+
 	m.mu.Lock()
 	now := m.now()
 	m.rollDayLocked(now)
@@ -140,6 +205,10 @@ func (m *Monitor) Tick() model.TrafficSample {
 	}
 	m.wanIface = iface
 	nc := nets[iface]
+	useOverride := hasWANOverride && !isExcludedWAN(iface, m.lanBridge)
+	if useOverride {
+		nc = netCounters{Rx: wanOverride.RxBytes, Tx: wanOverride.TxBytes}
+	}
 	var rxDelta, txDelta uint64
 	var rxBps, txBps int64
 	var seconds float64
@@ -157,6 +226,10 @@ func (m *Monitor) Tick() model.TrafficSample {
 			rxBps = int64(float64(rxDelta) * 8 / dt)
 			txBps = int64(float64(txDelta) * 8 / dt)
 		}
+	}
+	if useOverride && wanOverride.HasRate {
+		rxBps = wanOverride.RxBps
+		txBps = wanOverride.TxBps
 	}
 	m.lastNet[iface] = nc
 	m.lastIface = iface
@@ -234,8 +307,14 @@ func (m *Monitor) readNetDevLocked() map[string]netCounters {
 	return ParseNetDev(b)
 }
 
-func isExcludedWAN(iface string) bool {
-	return iface == "" || iface == "lo" || iface == "br0" || strings.HasPrefix(iface, "tun") || strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "vcli")
+func isExcludedWAN(iface, lanBridge string) bool {
+	if iface == "" || iface == "lo" || iface == "br0" || iface == "br-lan" {
+		return true
+	}
+	if lanBridge != "" && iface == lanBridge {
+		return true
+	}
+	return strings.HasPrefix(iface, "tun") || strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "vcli")
 }
 
 func (m *Monitor) hasCarrierLocked(iface string) bool {
@@ -260,7 +339,7 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 			if len(f) < 2 {
 				continue
 			}
-			if f[1] == "00000000" && !isExcludedWAN(f[0]) {
+			if f[1] == "00000000" && !isExcludedWAN(f[0], m.lanBridge) {
 				if len(nets) == 0 {
 					return f[0]
 				}
@@ -279,7 +358,7 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 			if len(f) < 10 {
 				continue
 			}
-			if f[0] == "00000000000000000000000000000000" && f[1] == "00" && !isExcludedWAN(f[9]) {
+			if f[0] == "00000000000000000000000000000000" && f[1] == "00" && !isExcludedWAN(f[9], m.lanBridge) {
 				if _, ok := nets[f[9]]; ok {
 					return f[9]
 				}
@@ -321,8 +400,16 @@ func (m *Monitor) detectWANLocked(nets map[string]netCounters) string {
 	}
 
 	// 4. Bridge fallback when WAN is unplugged or router acts as an AP / secondary gateway.
+	if m.lanBridge != "" {
+		if _, ok := nets[m.lanBridge]; ok {
+			return m.lanBridge
+		}
+	}
 	if _, ok := nets["br0"]; ok {
 		return "br0"
+	}
+	if _, ok := nets["br-lan"]; ok {
+		return "br-lan"
 	}
 	return "ppp0"
 }

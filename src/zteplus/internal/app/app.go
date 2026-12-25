@@ -262,7 +262,18 @@ func New(opts Options) (*App, error) {
 	if dataDir == "" {
 		dataDir = strings.TrimSpace(os.Getenv(config.EnvDataDir))
 	}
-	store, err := config.OpenWithDataDir(opts.ConfigPath, dataDir)
+	var plat platform.Adapter
+	if opts.Platform != nil {
+		plat = opts.Platform
+	} else if opts.Plane != nil {
+		// Offline unit tests inject a fake Plane: preserve the BE5100 baseline.
+		plat = platform.ZTEAdapter{}
+	} else {
+		plat = platform.Resolve(context.Background(), nil)
+	}
+	_, isMiWiFiPlat := plat.(platform.MiWiFiAdapter)
+	miWiFi := isMiWiFiPlat || (opts.Hardware != nil && opts.Hardware.IsMiWiFi())
+	store, err := (config.FileOptions{DataDir: dataDir, ExplicitPlatform: miWiFi}).Open(opts.ConfigPath)
 	if err != nil {
 		return nil, err
 	}
@@ -328,6 +339,7 @@ func New(opts Options) (*App, error) {
 
 	a := &App{
 		opts:           opts,
+		plat:           plat,
 		builtinBoxPath: strings.TrimSpace(opts.BuiltinBoxPath),
 		log:            opts.Logger,
 		store:          store,
@@ -339,14 +351,6 @@ func New(opts Options) (*App, error) {
 		started:        time.Now(),
 		binDir:         binDir,
 		freeFunc:       util.FreeSpace,
-	}
-	if opts.Platform != nil {
-		a.plat = opts.Platform
-	} else if opts.Plane != nil {
-		// Offline unit tests inject a fake Plane: preserve the BE5100 baseline.
-		a.plat = platform.ZTEAdapter{}
-	} else {
-		a.plat = platform.Resolve(context.Background(), nil)
 	}
 	if len(opts.BuiltinApplets) > 0 {
 		names := slices.Clone(opts.BuiltinApplets)
@@ -381,8 +385,13 @@ func New(opts Options) (*App, error) {
 	if a.hw.Capabilities == nil {
 		a.hw.Capabilities = []string{}
 	}
-	a.wifiDrv = wifi.NewDriver(a.hw.WiFiVendor, commandRunner{})
-	a.links.SetWiFiVendor(a.hw.WiFiVendor)
+	miWiFi = miWiFi || a.hw.IsMiWiFi()
+	wifiDriverVendor := a.hw.WiFiVendor
+	if miWiFi {
+		wifiDriverVendor = "miwifi"
+	}
+	a.wifiDrv = wifi.NewDriver(wifiDriverVendor, commandRunner{})
+	a.links.SetWiFiVendor(wifiDriverVendor)
 	plugCapMB := a.hw.EffectivePluginMemoryCapMB(cfg.Plugins.MemoryCapMB)
 	a.hw.Limits.PluginMemoryCapMB = plugCapMB
 	a.hwLimits = a.hw.EffectiveLimits()
@@ -408,19 +417,20 @@ func New(opts Options) (*App, error) {
 					a.dns.DetachPluginDNS(id)
 				}
 			},
-			BrIface:     cfg.Dataplane.BrIface,
-			WanIface:    cfg.Dataplane.WanIface,
-			LanCIDR:     cfg.Dataplane.LanCIDR,
-			FwMark:      cfg.Dataplane.FwMark,
-			RouteTable:  cfg.Dataplane.RouteTable,
-			RulePref:    cfg.Dataplane.RulePref,
-			DNSRealPort: realDNSPort,
-			ConsolePort: consolePort(cfg.Listen),
-			UUDPorts:    cfg.Dataplane.UUDPorts,
-			AntiDOT:     cfg.Dataplane.AntiDOT,
-			QuicReject:  cfg.Dataplane.QuicReject,
-			DefaultRole: cfg.Dataplane.DefaultRole,
-			StateFile:   filepath.Join(cfg.RuntimeDir, "ipforward-owned"),
+			BrIface:                  cfg.Dataplane.BrIface,
+			WanIface:                 cfg.Dataplane.WanIface,
+			LanCIDR:                  cfg.Dataplane.LanCIDR,
+			FwMark:                   cfg.Dataplane.FwMark,
+			RouteTable:               cfg.Dataplane.RouteTable,
+			RulePref:                 cfg.Dataplane.RulePref,
+			DNSRealPort:              realDNSPort,
+			ConsolePort:              consolePort(cfg.Listen),
+			UUDPorts:                 cfg.Dataplane.UUDPorts,
+			AntiDOT:                  cfg.Dataplane.AntiDOT,
+			QuicReject:               cfg.Dataplane.QuicReject,
+			DefaultRole:              cfg.Dataplane.DefaultRole,
+			DisableDefaultStockPorts: miWiFi,
+			StateFile:                filepath.Join(cfg.RuntimeDir, "ipforward-owned"),
 			Alert: func(msg string) {
 				a.raiseAlert(model.Alert{ID: "dataplane-" + strconv.FormatInt(time.Now().UnixNano(), 10), Level: "warn", Code: "dataplane", Message: msg})
 			},
@@ -456,11 +466,19 @@ func New(opts Options) (*App, error) {
 	a.devs = stewards.NewDeviceRegistry("/proc/net/arp", "/tmp/dhcp.leases", cfg.Devices, time.Now)
 	a.devs.SetLANBridge(cfg.Dataplane.BrIface)
 	a.devs.SetLANCIDR(cfg.Dataplane.LanCIDR)
-	a.devs.SetCommandRunner(commandRunner{})
+	var stockRunner stewards.CommandRunner
+	if !miWiFi {
+		stockRunner = commandRunner{}
+	}
+	a.devs.SetCommandRunner(stockRunner)
 	a.mon = stewards.NewMonitor(stewards.OSProcReader{}, cfg.Dataplane.WanIface, time.Now, func(e model.Event) {
 		a.notifyEvent(e)
 		a.raiseAlert(model.Alert{ID: "pcdn", Level: "warn", Code: "pcdn_ratio", Message: e.Message})
 	})
+	a.mon.SetLANBridge(cfg.Dataplane.BrIface)
+	if miWiFi && opts.Plane == nil {
+		a.mon.SetWANCounters(miWiFiWANCounters(commandRunner{}))
+	}
 	a.mon.SetPCDN(stewards.PCDNConfig{
 		Enabled: cfg.PCDN.Enabled, RatioThreshold: cfg.PCDN.RatioThreshold,
 		MinUploadMiB: cfg.PCDN.MinUploadMiB, WindowMinutes: cfg.PCDN.WindowMinutes,
@@ -476,7 +494,10 @@ func New(opts Options) (*App, error) {
 		stewards.DefaultEndpoints(),
 		time.Now,
 	)
-	a.sec = stewards.NewSecGuard(a.dp, commandRunner{}, cfg.Dataplane.LanCIDR, time.Now)
+	a.sec = stewards.NewSecGuard(a.dp, stockRunner, cfg.Dataplane.LanCIDR, time.Now)
+	if miWiFi && opts.Plane == nil {
+		a.sec.SetMiWiFiOTAPath("/etc/config/otapred")
+	}
 	a.wol = stewards.NewWOLPro(nil)
 	_ = a.wol.SetDefaultBroadcast(cfg.Dataplane.LanCIDR)
 	a.ip6 = stewards.NewIPv6Guard(dataplane.ExecRunner{})
@@ -484,7 +505,7 @@ func New(opts Options) (*App, error) {
 	a.initPluginHost()
 	if opts.StockTune != nil {
 		a.stock = opts.StockTune
-	} else if a.plat == nil || a.plat.SupportsStockTuning() {
+	} else if !miWiFi && (a.plat == nil || a.plat.SupportsStockTuning()) {
 		stOpts := stocktune.Options{
 			ConfigDir:       filepath.Dir(store.Path()),
 			RouterIP:        resolveStockRouterIP(cfg.Dataplane.BrIface, bindAddr, cfg.Dataplane.LanCIDR),
@@ -1813,6 +1834,9 @@ func (a *App) Hardware() hwprofile.Profile {
 			a.hwMu.Lock()
 			a.hw.Ports = probeCopy.Ports
 			a.hw.USB = probeCopy.USB
+			a.hw.OffloadEngine = probeCopy.OffloadEngine
+			a.hw.OffloadActive = probeCopy.OffloadActive
+			a.hw.OffloadFlows = probeCopy.OffloadFlows
 			if len(probeCopy.Radios) > 0 {
 				a.hw.Radios = probeCopy.Radios
 			}
@@ -1859,6 +1883,10 @@ func (a *App) displayModelName(cfg config.Config) string {
 				return "BE3600 Pro / ZXSLC SR7011"
 			case strings.Contains(upBoard, "SR7010"):
 				return "BE3600 / ZXSLC SR7010"
+			case upBoard == "RD03":
+				return "Xiaomi AX3000T (RD03)"
+			case upBoard == "RB06":
+				return "Redmi AX6000 (RB06)"
 			}
 			return board
 		}
@@ -2817,6 +2845,18 @@ type commandRunner struct{}
 
 func (commandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	return dataplane.ExecRunner{}.Run(ctx, name, args...)
+}
+
+func miWiFiWANCounters(cmd stewards.CommandRunner) func() (stewards.WANCounterReading, bool) {
+	return func() (stewards.WANCounterReading, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		raw, _, err := cmd.Run(ctx, "ubus", "call", "trafficd", "wan")
+		if err != nil || len(raw) == 0 {
+			return stewards.WANCounterReading{}, false
+		}
+		return stewards.ParseTrafficdWAN(raw)
+	}
 }
 
 func firstNonEmpty(a, b string) string {

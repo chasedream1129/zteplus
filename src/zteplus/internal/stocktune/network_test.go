@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	iofs "io/fs"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -147,5 +149,99 @@ func TestQualitySamples(t *testing.T) {
 	b, _ := json.Marshal(q)
 	if strings.Contains(string(b), "private") {
 		t.Fatal("leaked untrusted metadata")
+	}
+}
+
+type dirEntryStub string
+
+func (d dirEntryStub) Name() string                 { return string(d) }
+func (d dirEntryStub) IsDir() bool                  { return true }
+func (d dirEntryStub) Type() iofs.FileMode          { return iofs.ModeDir }
+func (d dirEntryStub) Info() (iofs.FileInfo, error) { return nil, iofs.ErrInvalid }
+
+type miwifiTestFS struct {
+	telemetryFS
+	dirs map[string][]string
+}
+
+func (m *miwifiTestFS) ReadDir(p string) ([]os.DirEntry, error) {
+	names, ok := m.dirs[p]
+	if !ok {
+		return nil, iofs.ErrNotExist
+	}
+	out := make([]os.DirEntry, 0, len(names))
+	for _, n := range names {
+		out = append(out, dirEntryStub(n))
+	}
+	return out, nil
+}
+
+func TestInspectLinuxNetworkAndHardwarePerfForMiWiFi(t *testing.T) {
+	const globalBrLan = "20010db8000000000000000000000001 05 40 00 80 br-lan\n" +
+		"fe800000000000000000000000000001 05 40 20 80 br-lan\n"
+	const zero = "00000000000000000000000000000000"
+	const v6Route = zero + " 00 " + zero + " 00 " + zero + " 00000400 00000000 00000000 00000003 pppoe-wan\n"
+	const v4Route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n" +
+		"eth0.4\t00000000\t0102A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+	const uciDHCP = "config dhcp 'lan'\n\toption interface 'lan'\n\toption start '5'\n\toption limit '250'\n\nconfig dhcp 'miot'\n\toption start '10'\n\toption limit '50'\n"
+	const leases = "1798140000 aa:bb:cc:dd:ee:01 198.51.100.11 phone *\n" +
+		"1798140000 aa:bb:cc:dd:ee:02 198.51.100.12 laptop *\n" +
+		"1798140000 aa:bb:cc:dd:ee:03 192.0.2.50 iot *\n"
+
+	fs := &miwifiTestFS{
+		telemetryFS: telemetryFS{
+			data: map[string]string{
+				"/proc/net/route":                            v4Route,
+				"/proc/net/if_inet6":                         globalBrLan,
+				"/proc/net/ipv6_route":                       v6Route,
+				"/etc/config/dhcp":                           uciDHCP,
+				"/tmp/dhcp.leases":                           leases,
+				"/sys/class/net/eth0.4/carrier":              "1\n",
+				"/sys/class/net/eth0.4/speed":                "1000\n",
+				"/sys/class/net/eth0.4/duplex":               "full\n",
+				"/sys/class/net/br-lan/queues/rx-0/rps_cpus": "3\n",
+				"/proc/sys/net/netfilter/nf_conntrack_count": "400\n",
+				"/proc/sys/net/netfilter/nf_conntrack_max":   "30720\n",
+				"/sys/class/thermal/thermal_zone0/temp":      "41200\n",
+				"/sys/class/thermal/thermal_zone0/type":      "cpu-thermal\n",
+			},
+		},
+		dirs: map[string][]string{
+			"/sys/class/thermal": {"thermal_zone0"},
+		},
+	}
+
+	netSum := InspectLinuxNetwork(fs, time.Now, "br-lan", "198.51.100.0/24")
+	if netSum.IPv4Default == nil || !*netSum.IPv4Default {
+		t.Fatalf("expected IPv4Default=true, got %+v", netSum.IPv4Default)
+	}
+	if netSum.IPv6Default == nil || !*netSum.IPv6Default {
+		t.Fatalf("expected IPv6Default=true, got %+v", netSum.IPv6Default)
+	}
+	if netSum.IPv6 == nil || !netSum.IPv6.Global || !netSum.IPv6.BridgeGlobal || netSum.IPv6.BridgeIface != "br-lan" {
+		t.Fatalf("unexpected IPv6 summary: %+v", netSum.IPv6)
+	}
+	if netSum.DHCP == nil || netSum.DHCP.Pools != 1 || netSum.DHCP.Addresses != 250 || netSum.DHCP.Observed == nil || *netSum.DHCP.Observed != 2 {
+		t.Fatalf("expected UCI lan DHCP summary (250 addr, 2 in-CIDR observed), got %+v", netSum.DHCP)
+	}
+	rawJSON, _ := json.Marshal(netSum)
+	for _, leak := range []string{"198.51.100", "phone", "laptop", "aa:bb"} {
+		if strings.Contains(string(rawJSON), leak) {
+			t.Fatalf("InspectLinuxNetwork leaked %q: %s", leak, rawJSON)
+		}
+	}
+
+	perf := InspectLinuxHardwarePerf(fs, time.Now, []string{"eth0.4"}, []string{"br-lan"})
+	if len(perf.Ethernet) != 1 || perf.Ethernet[0].Interface != "eth0.4" || perf.Ethernet[0].SpeedMbps != 1000 {
+		t.Fatalf("unexpected ethernet links: %+v", perf.Ethernet)
+	}
+	if perf.ConntrackCount != 400 || perf.ConntrackMax != 30720 {
+		t.Fatalf("unexpected conntrack: %d/%d", perf.ConntrackCount, perf.ConntrackMax)
+	}
+	if perf.RPSCPUs["br-lan"] != "3" {
+		t.Fatalf("unexpected RPSCPUs: %+v", perf.RPSCPUs)
+	}
+	if len(perf.Thermals) != 1 || perf.Thermals[0].Sensor != "cpu-thermal" || perf.Thermals[0].TempC < 41 || perf.Thermals[0].TempC > 42 {
+		t.Fatalf("unexpected thermals: %+v", perf.Thermals)
 	}
 }

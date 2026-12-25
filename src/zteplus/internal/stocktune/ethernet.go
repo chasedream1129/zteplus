@@ -19,8 +19,21 @@ type EthernetLink struct {
 }
 
 func ethernetLinks(fs FS) []EthernetLink {
+	return ethernetLinksFor(fs, []string{"eth0", "eth1", "eth2", "eth3", "eth4"})
+}
+
+func ethernetLinksFor(fs FS, ifaces []string) []EthernetLink {
+	if len(ifaces) == 0 {
+		ifaces = []string{"eth0", "eth1", "eth2", "eth3", "eth4"}
+	}
 	var links []EthernetLink
-	for _, iface := range []string{"eth0", "eth1", "eth2", "eth3", "eth4"} {
+	seen := map[string]bool{}
+	for _, iface := range ifaces {
+		iface = strings.TrimSpace(iface)
+		if iface == "" || seen[iface] {
+			continue
+		}
+		seen[iface] = true
 		dir := "/sys/class/net/" + iface + "/"
 		readRaw := func(name string) (string, error) {
 			b, err := fs.ReadFile(dir + name)
