@@ -125,6 +125,7 @@ export interface USBInfo {
 }
 export interface SilentUpgrade {
   known: boolean
+  source?: string
   all_locked: boolean
   auto_upgrade: number
   scheduled_upgrade: number
@@ -145,7 +146,9 @@ export interface TierLimits {
   adblock_flash_budget_bytes?: number
 }
 export interface HardwareProfile {
+  vendor?: string
   board_type?: string
+  firmware_version?: string
   cpu_name?: string
   cpu_cores: number
   ram_mb: number
@@ -154,9 +157,13 @@ export interface HardwareProfile {
   tier: ResourceTier
   conntrack_max: number
   ffe_max_flows: number
+  offload_engine?: string
+  offload_active?: boolean
+  offload_flows?: number
   wifi_vendor: string
   has_mlo: boolean
   has_aes_ce?: boolean
+  memory_cgroup?: boolean
   ports?: EthPort[]
   radios?: RadioSummary[]
   usb: USBInfo

@@ -186,7 +186,31 @@ function ReleaseNotes({ notes }: { notes?: string }) {
   return <div class="update-notes">{children}</div>
 }
 
-export function UpdateCard() {
+export function resolveFirmwareUpgradeGuide(vendor?: string): {
+  summary: string
+  intro: string
+  recommended: string
+  afterward: string
+} {
+  if (vendor === 'xiaomi') {
+    return {
+      summary: '想升级小米官方固件？',
+      intro: '这里升级的是 ZTEPlus 控制台；如需手动升级小米原厂固件，请注意部分版本可能会重置 SSH 或自启项。',
+      recommended:
+        '推荐做法：① 先在下方导出一次 .zteplus 配置 → ② 确认已保留持久化 SSH 入口，并按需通过 SSH 执行 /data/zteplus/uninstall.sh --keep-config 清理运行态与防火墙链 → ③ 去小米管理页手动升级 → ④ 升完确认 SSH 可用后重新部署 ZTEPlus。',
+      afterward:
+        '如果升级后面板无法访问：通过 SSH 执行 /data/zteplus/stop.sh --clean-firewall 可一键恢复原厂直连并清理所有 ZTEPLUS 防火墙链。',
+    }
+  }
+  return {
+    summary: '想升级中兴官方固件？',
+    intro: '这里升级的是 ZTEPlus 控制台；已关闭的后台静默更新不会影响你去原厂管理页手动升级中兴官方固件。',
+    recommended: '',
+    afterward: '',
+  }
+}
+
+export function UpdateCard({ vendor }: { vendor?: string } = {}) {
   const { status, notify, setUpdateRestarting } = useConsole()
   const remote = useRemote<UpdateStatus>('/system/update', 0)
   const action = useAction()
@@ -820,17 +844,24 @@ export function UpdateCard() {
           </div>
 
           <details class="disclosure">
-            <summary>想升级中兴官方固件？</summary>
+            <summary>{resolveFirmwareUpgradeGuide(vendor).summary}</summary>
             <div class="stack tight" style="margin-top:8px">
-              <small class="muted">
-                这里升级的是 ZTEPlus 控制台；已关闭的后台静默更新不会影响你去原厂管理页手动升级中兴官方固件。
-              </small>
-              <small class="muted">
-                <b>推荐做法：</b>① 先在下方导出一次 <code>.zteplus</code> 配置 → ② 在 <b>ZTEPlus 工具箱</b>点「仅卸载面板（保留 SSH）」（<b>切勿点「彻底恢复原厂」</b>，会删掉 SSH）→ ③ 去原厂管理页手动升级 → ④ 升完用工具箱补存新版备份并装回 ZTEPlus。
-              </small>
-              <small class="muted">
-                <b>如果已经在原厂后台直接点了升级：</b>通常不会伤网（扩展空间与 SSH 独立保留，若新固件暂不兼容，ZTEPlus 会自动安全退出恢复原厂直连）。升级完成后打开 <b>ZTEPlus 工具箱</b>体检并补存一份新版备份即可。
-              </small>
+              <small class="muted">{resolveFirmwareUpgradeGuide(vendor).intro}</small>
+              {vendor === 'xiaomi' ? (
+                <>
+                  <small class="muted">{resolveFirmwareUpgradeGuide(vendor).recommended}</small>
+                  <small class="muted">{resolveFirmwareUpgradeGuide(vendor).afterward}</small>
+                </>
+              ) : (
+                <>
+                  <small class="muted">
+                    <b>推荐做法：</b>① 先在下方导出一次 <code>.zteplus</code> 配置 → ② 在 <b>ZTEPlus 工具箱</b>点「仅卸载面板（保留 SSH）」（<b>切勿点「彻底恢复原厂」</b>，会删掉 SSH）→ ③ 去原厂管理页手动升级 → ④ 升完用工具箱补存新版备份并装回 ZTEPlus。
+                  </small>
+                  <small class="muted">
+                    <b>如果已经在原厂后台直接点了升级：</b>通常不会伤网（扩展空间与 SSH 独立保留，若新固件暂不兼容，ZTEPlus 会自动安全退出恢复原厂直连）。升级完成后打开 <b>ZTEPlus 工具箱</b>体检并补存一份新版备份即可。
+                  </small>
+                </>
+              )}
             </div>
           </details>
 

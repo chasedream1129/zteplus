@@ -7,7 +7,7 @@
 
 ## 硬件探测与原生遥测能力
 
-- **身份与档位**：`hwprofile` 优先读取中兴 `/proc/capability/boardtype`；不存在时回退读取 `/usr/share/xiaoqiang/xiaoqiang_version`（`HARDWARE` / `ROM`）、`/proc/device-tree/model` 与 `/proc/mtd` 整片记录（`spi*` / `spi-nand` / `whole flash`），并探测 `/proc/cgroups` 的 `memory` 控制器状态。插件宿主动态解析 `/proc/mounts` 中的 `memory` cgroup 挂载点：在 RD03 联合挂载（`/sys/fs/cgroup` 含 `cpuset,memory`）下自动继承 `cpuset.cpus`/`cpuset.mems` 并激活内核硬限额（`cgroup_active=true`），在 RB06（内核未启用 `memory` cgroup）下自动零目录残留降级为软 RSS 监控。
+- **身份与档位**：通过 `v2.1.0` `internal/platform` 适配注册表注册 `MiWiFiAdapter`（优先级 `80`，低于中兴 `100`、高于通用 OpenWrt `10`），检测 `/usr/share/xiaoqiang/xiaoqiang_version`（`HARDWARE` / `ROM`），读取 `/proc/device-tree/model` 与 `/proc/mtd` 整片记录（`spi*` / `spi-nand` / `whole flash`），并探测 `/proc/cgroups` 的 `memory` 控制器状态。插件宿主动态解析 `/proc/mounts` 中的 `memory` cgroup 挂载点：在 RD03 联合挂载（`/sys/fs/cgroup` 含 `cpuset,memory`）下自动继承 `cpuset.cpus`/`cpuset.mems` 并激活内核硬限额（`cgroup_active=true`），在 RB06（内核未启用 `memory` cgroup）下自动零目录残留降级为软 RSS 监控。
 - **只读 Level-1 网络与硬件遥测**：在禁用中兴 Level-3 `stock_tuning` 写入的前提下，`GET /api/v1/system/network-summary` 与 AI MCP `stock_wifi_status`/`stock_hardware_perf` 为 MiWiFi 提供 100% 只读的原生遥测（`br-lan` 双栈路由与 IPv6 状态、UCI `/etc/config/dhcp` 地址池与子网过滤租约计数、`iwinfo` 频段质量、`eth*` 统计、conntrack、`NET_RX` 核分布、RPS、`cpu-thermal` 温度与 MTD 坏块），并为 `zteplus://guide` 追加 MiWiFi 运行时说明。
 - **物理以太网口探测**：零子进程解析 `/etc/config/network`（`wan`/`lan` 与 `switch_vlan` 非标签物理口）并结合 `/sys/class/net/<iface>/carrier` 读取实时链路状态，自动排除内部虚拟口（如 `eth0.6`）与无物理端口绑定的 VLAN（如 RB06 `eth0.4`），并在可用时兼容 `swconfig` 高于 1G 的协商速率读取。
 - **MTK HWNAT / WED 硬件卸载遥测**：只读探测 `/sys/kernel/debug/hnat/hook_toggle`、`whnat_interface` 与 `all_entry` 活跃 `state=BIND` 流表计数，在系统页硬件能力卡片展示 `MTK HWNAT/WED` 状态而不误报中兴 `FFE`。

@@ -128,6 +128,30 @@ function formatPortSpeed(mbps: number): string {
   return mbps >= 2500 ? `${mbps / 1000}G` : mbps >= 1000 ? '1G' : `${mbps}M`
 }
 
+export function formatForwardingCapacity(
+  hw: Pick<HardwareProfile, 'conntrack_max' | 'ffe_max_flows' | 'offload_engine' | 'offload_active' | 'offload_flows'>,
+): string {
+  const parts: string[] = []
+  if (hw.conntrack_max > 0) parts.push(`Conntrack ${hw.conntrack_max.toLocaleString('zh-CN')}`)
+  if (hw.ffe_max_flows > 0) {
+    parts.push(`FFE ${hw.ffe_max_flows.toLocaleString('zh-CN')}`)
+  } else if (hw.offload_engine) {
+    const label = hw.offload_engine === 'mtk_hnat_wed' ? 'MTK HWNAT/WED' : 'MTK HWNAT'
+    if (hw.offload_active) {
+      parts.push(
+        hw.offload_flows && hw.offload_flows > 0
+          ? `${label} 已启用（活跃 ${hw.offload_flows.toLocaleString('zh-CN')} 条）`
+          : `${label} 已启用`,
+      )
+    } else if (hw.offload_active === false) {
+      parts.push(`${label} 未启用`)
+    } else {
+      parts.push(label)
+    }
+  }
+  return parts.join(' · ') || '—'
+}
+
 export function resolveSystemFirmware(
   info?: Pick<Info, 'firmware' | 'firmware_version' | 'firmware_baseline' | 'hardware'> | null,
   model?: string,
@@ -820,6 +844,12 @@ export function buildSilentUpgradeRows(
   u: SilentUpgrade | undefined,
   formatVal: (v?: number) => Child,
 ): [Child, Child][] {
+  if (u?.source === 'miwifi_otapred') {
+    return [
+      ['固件自动升级 (otapred)', formatVal(u.auto_upgrade)],
+      ['插件自动升级 (otapred)', formatVal(u.scheduled_upgrade)],
+    ]
+  }
   const rows: [Child, Child][] = [
     ['自动升级', formatVal(u?.auto_upgrade)],
     ['计划升级', formatVal(u?.scheduled_upgrade)],
@@ -832,11 +862,27 @@ export function buildSilentUpgradeRows(
   return rows
 }
 
-function AboutCard() {
+export function resolveAboutCopy(vendor?: string): { summary: string; affiliation: string } {
+  if ((vendor || '').trim().toLowerCase() === 'xiaomi') {
+    return {
+      summary:
+        '面向原厂固件路由器的零刷机开源增强控制台（当前运行于小米 MiWiFi 适配模式），完整保留原厂无线与 MTK HWNAT/WED 硬件加速。',
+      affiliation: '小米（Xiaomi）及中兴通讯（ZTE）',
+    }
+  }
+  return {
+    summary:
+      '面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。',
+    affiliation: '中兴通讯（ZTE）',
+  }
+}
+
+function AboutCard({ vendor }: { vendor?: string }) {
   const { status } = useConsole()
   const [licenses, showLicenses] = useState(false)
   const ver = status.build?.match(/^\d+\.\d+\.\d+[^+]*/)?.[0] || status.version
   const commit = status.build?.includes('+') ? status.build.slice(status.build.indexOf('+') + 1) : ''
+  const about = resolveAboutCopy(vendor)
   return (
     <Card
       class="span"
@@ -848,7 +894,7 @@ function AboutCard() {
       }
       side={<Badge tone="teal">GPL-3.0 开源</Badge>}
     >
-      <p>面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
+      <p>{about.summary}</p>
       <div class="about-links">
         <a class="btn" href={repoURL} target="_blank" rel="noreferrer">
           GitHub 仓库
@@ -875,7 +921,7 @@ function AboutCard() {
         </Button>
       </div>
       <small class="muted">
-        当前版本 v{ver}{commit ? `（${commit}）` : ''} · 本项目为独立社区开源项目，与中兴通讯（ZTE）无任何官方关联。
+        当前版本 v{ver}{commit ? `（${commit}）` : ''} · 本项目为独立社区开源项目，与{about.affiliation}无任何官方关联。
       </small>
       {licenses && <LicenseModal close={() => showLicenses(false)} />}
     </Card>
@@ -1074,7 +1120,7 @@ export default function System() {
               </div>
             </dl>
           </section>
-          <UpdateCard />
+          <UpdateCard vendor={hw?.vendor} />
           <BackupCard />
           <DiagnosticsCard />
           <details
@@ -1129,7 +1175,9 @@ export default function System() {
                     <Facts rows={buildSilentUpgradeRows(u, switchVal)} />
                     {u && !u.all_locked && (
                       <div class="hint amber" role="status">
-                        检测到原厂自动升级开关未完全关闭，固件更新可能导致控制台失效。建议在 ZTEPlus 工具箱中关闭原厂自动更新。
+                        {u.source === 'miwifi_otapred'
+                          ? '检测到原厂自动升级开关未完全关闭，固件更新可能导致 SSH 或控制台失效。建议在小米路由器管理后台关闭原厂自动更新。'
+                          : '检测到原厂自动升级开关未完全关闭，固件更新可能导致控制台失效。建议在 ZTEPlus 工具箱中关闭原厂自动更新。'}
                       </div>
                     )}
                   </>
@@ -1161,7 +1209,7 @@ export default function System() {
                       ],
                       [
                         '硬件转发容量',
-                        `Conntrack ${hw.conntrack_max.toLocaleString('zh-CN')} · FFE ${hw.ffe_max_flows.toLocaleString('zh-CN')}`,
+                        formatForwardingCapacity(hw),
                       ],
                       [
                         '档位自适配配额',
@@ -1258,7 +1306,11 @@ export default function System() {
                 <Failure error={recovery.error} retry={recovery.reload} />
                 <div class="stack tight">
                   <small>主程序响应与业务可用性分别检查。<a href="/dns">DNS 优选</a>可核对上游，<a href="/plugins">插件中心</a>可查看业务状态和撤权。</small>
-                  <small>面板无法访问时，可通过 ZTEPlus 工具箱检查 SSH 和插件停用入口。请先核对设备与备份。</small>
+                  <small>
+                    {hw?.vendor === 'xiaomi'
+                      ? '面板无法访问时，可通过 SSH 执行 /data/zteplus/stop.sh --clean-firewall 恢复原厂直连，或检查 /var/run/zteplus/logs/daemon.log。'
+                      : '面板无法访问时，可通过 ZTEPlus 工具箱检查 SSH 和插件停用入口。请先核对设备与备份。'}
+                  </small>
                 </div>
                 <Facts
                   rows={([
@@ -1292,7 +1344,7 @@ export default function System() {
               <div class="span">
                 <CPUDetails />
               </div>
-              <AboutCard />
+              <AboutCard vendor={hw?.vendor} />
             </div>
           </details>
         </div>

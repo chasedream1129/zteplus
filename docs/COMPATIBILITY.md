@@ -10,6 +10,10 @@
 
 详见[正式版发布条件](ROADMAP.md)与[复验回执](design/DEVICE-VALIDATION.md)。按机型、固件、宿主构建和插件版本区分历史实测、本版离线结果与本版实机结果。
 
+## 实验性 MiWiFi 控制面
+
+小米 AX3000T（`RD03`）与 Redmi AX6000（`RB06`）当前处于[跨品牌控制面实验适配阶段](devices/MIWIFI.md)（基于 `v2.1.0` `internal/platform` 适配层注册 `MiWiFiAdapter`），未列入工具箱（`ZTEPlus-Tool`）或 Tier 1/2 支持列表。资源档位 `compact` / `standard` 仅反映内存预算，持久化安装、冷启与标准卸载仍在实机验收中。
+
 ## 支持级别说明
 
 - **Tier 1（`ZTEPlus-Tool` 独立工具箱）**：支持原厂 `config.bin` 冷备与往返校验、开关 Telnet、一键固化公钥 SSH（Dropbear）与关闭静默升级，无需安装 ZTEPlus 面板。
